@@ -13,9 +13,11 @@ All quantities are in reduced LJ units (epsilon = sigma = m = 1). Positions are 
 """
 import math
 import itertools
+import numpy as np
 import torch
 import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
+from scipy.spatial import cKDTree
 
 
 # ======================================================================================================================
@@ -77,10 +79,38 @@ def _cell_list_knn_single(x, L, k, r_cell):
         r_cell = r_cell * 1.35                                # too few candidates somewhere: larger cells, retry
 
 
+# k-NN backend for CPU tensors.
+#   "kdtree": exact periodic k-NN with scipy's cKDTree. The cell list below builds (N, 27 * max_per_cell) candidate
+#             tensors (about 90x more candidate pairs than graph edges for k = 8 and r_cell = 2.5); that work is
+#             memory-bandwidth bound and does not scale with the number of threads.
+#   "cell"  : the original brute-force / cell-list path (as used in training, which ran on GPU).
+# cKDTree.query starts one new Python thread per worker on every call, so the number of workers is capped:
+# at most max_workers, at most torch.get_num_threads(), and at least min_queries_per_worker queries per worker.
+KNN = {"cpu_backend": "kdtree", "max_workers": 16, "min_queries_per_worker": 500}
+
+
+def _kdtree_knn_single(x, L, k):
+    """Exact periodic k-NN for one configuration x: (N,3) on the CPU. Returns (N,k) indices sorted by distance."""
+    N = x.shape[0]
+    k_eff = min(k, N - 1)
+    xn = np.mod(x.detach().to(torch.float64).numpy(), L)
+    xn[xn >= L] = 0.0  # np.mod can round up to exactly L; cKDTree requires coordinates in [0, L)
+    workers = max(1, min(torch.get_num_threads(), KNN["max_workers"], N // KNN["min_queries_per_worker"]))
+    tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build for near-uniform data
+    _, nb = tree.query(xn, k=k_eff + 1, workers=workers)
+    nb = nb.reshape(N, k_eff + 1)
+    self_m = nb == np.arange(N)[:, None]
+    self_m[~self_m.any(axis=1), -1] = True  # self not returned (coincident particles): drop the farthest instead
+    return torch.from_numpy(nb[~self_m].reshape(N, k_eff)).to(x.device)
+
+
 def build_knn(x, L, k, r_cell=2.5, brute_below=1200):
-    """Neighbour graph (B,N,k). Brute force for small N, cell list for large N."""
+    """Neighbour graph (B,N,k). On CPU: periodic k-d tree (see KNN). Otherwise: brute force for small N, cell list
+    for large N."""
     B, N, _ = x.shape
     with torch.no_grad():
+        if x.device.type == "cpu" and KNN["cpu_backend"] == "kdtree":
+            return torch.stack([_kdtree_knn_single(x[b], L, k) for b in range(B)], 0)
         if N <= brute_below:
             return knn_min_image(x, L, k)
         return torch.stack([_cell_list_knn_single(x[b], L, k, r_cell)
@@ -483,38 +513,67 @@ class EGNNField(nn.Module):
         return self.t_mlp(t.unsqueeze(-1))  # linear input (used in the paper)
 
     def forward(self, x, t, cond, L):
-        """x: (B,N,3) positions, t: (B,) flow time, cond: (B,2) = (T*, rho*), L: box length. Returns v: (B,N,3)."""
+        """x: (B,N,3) positions, t: (B,) flow time, cond: (B,2) = (T*, rho*), L: box length. Returns v: (B,N,3).
+
+        Computed in a rearranged but mathematically equivalent form (same parameters):
+          - the first linear layer of each edge MLP, W [h_i, h_j, e_ij] + b, is split as
+            (W_i h_i + b) + (W_j h)_j + W_e e_ij: the node terms are computed once per particle and gathered, so the
+            (B,N,k,2*dim+n_edge) concatenation is never formed;
+          - the geometry (d_ij, |d_ij|, edge features) is computed once per call, since x is fixed within a call, and
+            the edge-feature terms of all layers come from one matrix product;
+          - scalar_weight and msg_gate are evaluated with one matrix product; in the last layer the node update
+            (msg_gate, update_feat) is skipped, since it does not affect v;
+          - without autograd (sampling), activations and the gate product are applied in place."""
         B, N, _ = x.shape
+        D = self.hidden_features_dim
+        F_ = torch.nn.functional
+        inplace = not torch.is_grad_enabled()
         idx = build_knn(x, L, self.k)  # (B,N,k) neighbours
-        kk = idx.shape[-1]
         bidx = torch.arange(B, device=x.device).view(B, 1, 1)
+
+        # geometry, fixed within one call
+        d = x.unsqueeze(2) - x[bidx, idx]                      # (B,N,k,3)
+        d = d - L * torch.round(d / L)                          # minimum image
+        dist = torch.linalg.norm(d, dim=-1)                     # (B,N,k)
+        direction = d / (dist.unsqueeze(-1) + 1.0)              # (x_i - x_j) / (d_ij + 1)
+        W_e = torch.cat([mlp[0].weight[:, 2 * D:] for mlp in self.edge_msg], dim=0)   # (n_mp*D, n_edge)
+        e_proj = torch.matmul(self._edge_feat(dist), W_e.T)    # (B,N,k,n_mp*D)
 
         temb = self._time_feat(t)      # (B, dim)
         cemb = self.c_mlp(cond)        # (B, dim)
 
         # identical initial features for all particles: embedding of flow time + thermodynamic state
-        g = (temb + cemb).unsqueeze(1).expand(B, N, self.hidden_features_dim)
-        h = self.node0(torch.cat([g, torch.zeros_like(g)], dim=-1))
+        g = (temb + cemb).unsqueeze(1)                          # (B,1,dim)
+        h = self.node0(torch.cat([g, torch.zeros_like(g)], dim=-1)).expand(B, N, D)
 
         v = torch.zeros_like(x)  # (B,N,3) velocity accumulator
         for l in range(self.n_mp):
-            h_j = h[bidx, idx]  # (B,N,k,dim) neighbour features
-            xj = x[bidx, idx]   # (B,N,k,3) neighbour positions
-            d = x.unsqueeze(2) - xj
-            d = d - L * torch.round(d / L)  # minimum image
-            dist = torch.linalg.norm(d, dim=-1)  # (B,N,k)
+            lin1, lin2 = self.edge_msg[l][0], self.edge_msg[l][2]
 
-            h_i = h.unsqueeze(2).expand(B, N, kk, self.hidden_features_dim)
-            m = self.edge_msg[l](torch.cat([h_i, h_j, self._edge_feat(dist)], dim=-1))  # (B,N,k,dim)
+            # node terms of the first edge layer: [W_i h + b, W_j h]
+            W_ij = torch.cat([lin1.weight[:, :D], lin1.weight[:, D:2 * D]], dim=0)  # (2*dim, dim)
+            hp = torch.matmul(h, W_ij.T)                        # (B,N,2*dim)
+            pre = hp[..., D:][bidx, idx]                        # (B,N,k,dim) W_j h_j, gathered (new tensor)
+            e_l = e_proj[..., l * D:(l + 1) * D]
+            h_i = (hp[..., :D] + lin1.bias).unsqueeze(2)        # (B,N,1,dim)
+            pre = pre.add_(e_l).add_(h_i) if inplace else pre + e_l + h_i
+            m = F_.silu(lin2(F_.silu(pre, inplace=inplace)), inplace=inplace)   # (B,N,k,dim) message
+
+            # The node update of the last layer does not affect v: skip msg_gate and update_feat there.
+            last = l == self.n_mp - 1
+            if last:
+                heads = self.scalar_weight[l](m)                # (B,N,k,1)
+            else:  # scalar_weight and msg_gate in one product: (B,N,k,2)
+                heads = F_.linear(m, torch.cat([self.scalar_weight[l].weight, self.msg_gate[l].weight], dim=0),
+                                  torch.cat([self.scalar_weight[l].bias, self.msg_gate[l].bias], dim=0))
 
             # equivariant velocity contribution: scalar weight times (x_i - x_j) / (d_ij + 1)
-            direction = d / (dist.unsqueeze(-1) + 1.0)
-            v = v + (self.scalar_weight[l](m) * direction).sum(dim=2)
+            v = v + (heads[..., :1] * direction).sum(dim=2)
 
-            gate = torch.sigmoid(self.msg_gate[l](m))  # (B,N,k,1)
-            m_agg = (gate * m).sum(dim=2)
-
-            h = h + self.update_feat[l](torch.cat([h, m_agg], dim=-1))  # residual node update
+            if not last:
+                gate = torch.sigmoid(heads[..., 1:])            # (B,N,k,1)
+                m_agg = (m.mul_(gate) if inplace else gate * m).sum(dim=2)
+                h = h + self.update_feat[l](torch.cat([h, m_agg], dim=-1))  # residual node update
 
             if self.substract_mean_v: v = v - v.mean(dim=1, keepdim=True)  # zero-mean projection
 
