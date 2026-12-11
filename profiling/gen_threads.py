@@ -88,7 +88,8 @@ def main():
         done = set(zip(old.N, old.threads, old.rep, blk, rg, kb))
     model, fm = load_model(a.ckpt, a.code_dir)
     print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}; "
-          f"numba {getattr(getattr(fm, 'numba', None), '__version__', 'not installed')}")
+          f"numba {getattr(getattr(fm, 'numba', None), '__version__', 'not installed')} "
+          f"(max threads {os.environ.get('NUMBA_NUM_THREADS')})")
     knn_default = getattr(fm, "KNN", {}).get("cpu_backend", "kdtree")
 
     for N, p, blk, rg, kb in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm, a.knn):
@@ -122,7 +123,8 @@ def main():
                     sample(model, N, rep)
                 pool = getattr(fm, "_KNN_POOL", {})
                 nb = getattr(fm, "numba", None)
-                layer = nb.threading_layer() if nb is not None and kb == "numba" else None
+                layer = (f"{nb.threading_layer()}, {nb.get_num_threads()} of max {nb.config.NUMBA_NUM_THREADS} "
+                         f"threads") if nb is not None and kb == "numba" else None
                 print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN {kb}; k-NN pool: {pool.get('size')} "
                       f"threads on {pool.get('cpus')} CPUs; numba threading layer {layer}", flush=True)
                 print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)

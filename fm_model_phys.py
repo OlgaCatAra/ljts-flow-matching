@@ -21,6 +21,24 @@ import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+def _all_cpus():
+    """Number of CPUs this process may use: the union of the affinity masks of all its threads. With OMP_PROC_BIND,
+    the main thread alone is pinned to one core (see _process_cpus)."""
+    try:
+        cpus = set()
+        for tid in os.listdir("/proc/self/task"):
+            try:
+                cpus |= os.sched_getaffinity(int(tid))
+            except OSError:
+                pass
+        return len(cpus) or os.cpu_count()
+    except (OSError, AttributeError):
+        return os.cpu_count()
+
+
+# numba fixes its maximum number of threads at import, from the affinity of the importing thread (one core with
+# OMP_PROC_BIND): set it from all CPUs of the process instead, unless the user set it.
+os.environ.setdefault("NUMBA_NUM_THREADS", str(max(1, _all_cpus() or 1)))
 try:
     import numba          # optional: parallel cell-list k-NN on CPU (otherwise scipy's cKDTree)
 except ImportError:
