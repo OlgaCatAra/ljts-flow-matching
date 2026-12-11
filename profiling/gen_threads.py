@@ -19,10 +19,8 @@ import pandas as pd
 import torch
 
 # ---------------- SETTINGS ----------------
-#RUNS2 = "/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/profiling"
-RUNS="/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/old"
-CKPT = f"/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/out/allmatch_scratch/model_490.pt"
-CODE_DIR = "/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/profiling"                     # folder with the fm_model_phys.py that matches the checkpoint
+CKPT = f"../checkpoints/model_490.pt"
+CODE_DIR = "../."                     # folder with the fm_model_phys.py that matches the checkpoint
 N_LIST = [200000]
 THREADS = [2, 8, 16, 32, 64]
 REPS = 1
