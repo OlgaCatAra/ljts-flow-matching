@@ -35,12 +35,18 @@ The model generates near-equilibrium particle configurations of homogeneous LJTS
 
 ```
 .
-├── train_model.sh          # SLURM script with the exact training command used 
+├── train_model.sh          # SLURM script with the exact training command used
+├── run.py
+├── fm_model_phys.py
+├── extra.py
+├── dataset.py
+└── data/
 └── checkpoints/
     ├── model_490.pt        # trained model (epoch 490, selected by physics metrics)
     ├── config.json         # model and loss configuration of the checkpoint
     ├── mean.npy            # normalisation statistics of the conditioning variables
     └── std.npy
+
 ```
 
 ## Training
