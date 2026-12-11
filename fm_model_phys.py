@@ -105,8 +105,8 @@ def _cell_list_knn_single(x, L, k, r_cell):
 
 
 # k-NN backend for CPU tensors (all exact; they differ only in the order of equidistant neighbours).
-#   "numba" : cell-list search compiled with numba, parallel over particles (see _numba_knn_single). Used when numba
-#             is installed; otherwise "kdtree".
+#   "numba" : cell-list search compiled with numba, parallel over particles (see _numba_knn_single). The default;
+#             without numba installed it raises an error (no silent fallback).
 #   "kdtree": periodic k-d tree (scipy's cKDTree). The tree is built serially; the queries are split into chunks and
 #             run on a persistent thread pool (cKDTree.query releases the GIL, but the Python code around it does not,
 #             which limits scaling). scipy's own workers= argument is not used: it starts new threads on every call.
@@ -117,7 +117,7 @@ def _cell_list_knn_single(x, L, k, r_cell):
 #   chunks_per_worker: chunks per worker, for load balance ("kdtree")
 #   min_chunk        : minimum number of queries per chunk ("kdtree"; bounds the per-chunk overhead for small N)
 #   cell_occupancy   : mean number of particles per cell ("numba")
-KNN = {"cpu_backend": "numba" if numba is not None else "kdtree", "n_workers": None, "chunks_per_worker": 2,
+KNN = {"cpu_backend": "numba", "n_workers": None, "chunks_per_worker": 2,
        "min_chunk": 1024, "cell_occupancy": 3.0}
 _KNN_POOL = {"pool": None, "size": 0}
 
@@ -335,9 +335,12 @@ def build_knn(x, L, k, r_cell=2.5, brute_below=1200):
     """Neighbour graph (B,N,k). On CPU: see KNN. Otherwise: brute force for small N, cell list for large N."""
     B, N, _ = x.shape
     with torch.no_grad():
-        if x.device.type == "cpu" and KNN["cpu_backend"] == "numba" and numba is not None:
+        if x.device.type == "cpu" and KNN["cpu_backend"] == "numba":
+            if numba is None:
+                raise ImportError("The CPU k-NN backend 'numba' (fm_model_phys.KNN['cpu_backend']) needs numba: "
+                                  "install it (pip install numba), or set KNN['cpu_backend'] = 'kdtree' (slower).")
             return torch.stack([_numba_knn_single(x[b], L, k) for b in range(B)], 0)
-        if x.device.type == "cpu" and KNN["cpu_backend"] in ("kdtree", "numba"):
+        if x.device.type == "cpu" and KNN["cpu_backend"] == "kdtree":
             return torch.stack([_kdtree_knn_single(x[b], L, k) for b in range(B)], 0)
         if N <= brute_below:
             return knn_min_image(x, L, k)
