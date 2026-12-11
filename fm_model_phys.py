@@ -12,7 +12,9 @@ Contents
 All quantities are in reduced LJ units (epsilon = sigma = m = 1). Positions are in a cubic periodic box of side L.
 """
 import math
+import os
 import itertools
+from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 import torch.nn as nn
@@ -84,24 +86,69 @@ def _cell_list_knn_single(x, L, k, r_cell):
 #             tensors (about 90x more candidate pairs than graph edges for k = 8 and r_cell = 2.5); that work is
 #             memory-bandwidth bound and does not scale with the number of threads.
 #   "cell"  : the original brute-force / cell-list path (as used in training, which ran on GPU).
-# cKDTree.query starts one new Python thread per worker on every call, so the number of workers is capped:
-# at most max_workers, at most torch.get_num_threads(), and at least min_queries_per_worker queries per worker.
-KNN = {"cpu_backend": "kdtree", "max_workers": 16, "min_queries_per_worker": 500}
+# The tree is built serially; the queries are split into chunks and run on a persistent thread pool (cKDTree.query
+# releases the GIL). scipy's own workers= argument is not used: it starts new threads on every call.
+#   n_workers        : pool size; None = torch.get_num_threads()
+#   chunks_per_worker: chunks per worker, for load balance
+#   min_chunk        : minimum number of queries per chunk (bounds the per-chunk overhead for small N)
+KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 4, "min_chunk": 1024}
+_KNN_POOL = {"pool": None, "size": 0}
+
+
+def _process_cpus():
+    """CPUs used by this process: the union of the affinity masks of all its threads, or None if unknown.
+    With OMP_PROC_BIND set, the OpenMP runtime pins every thread, including the main thread, to one place, and a
+    new thread inherits the mask of the thread that creates it; pool threads would then all share one core."""
+    if not hasattr(os, "sched_getaffinity"):
+        return None
+    cpus = set()
+    try:
+        for tid in os.listdir("/proc/self/task"):
+            try:
+                cpus |= os.sched_getaffinity(int(tid))
+            except OSError:
+                pass
+    except OSError:
+        return None
+    return cpus or None
+
+
+def _knn_pool(n):
+    if _KNN_POOL["size"] != n:
+        if _KNN_POOL["pool"] is not None:
+            _KNN_POOL["pool"].shutdown(wait=True)
+        cpus = _process_cpus()
+        init = (lambda: os.sched_setaffinity(0, cpus)) if cpus else None
+        _KNN_POOL["pool"] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="knn", initializer=init)
+        _KNN_POOL["size"] = n
+    return _KNN_POOL["pool"]
 
 
 def _kdtree_knn_single(x, L, k):
     """Exact periodic k-NN for one configuration x: (N,3) on the CPU. Returns (N,k) indices sorted by distance."""
     N = x.shape[0]
     k_eff = min(k, N - 1)
-    xn = np.mod(x.detach().to(torch.float64).numpy(), L)
-    xn[xn >= L] = 0.0  # np.mod can round up to exactly L; cKDTree requires coordinates in [0, L)
-    workers = max(1, min(torch.get_num_threads(), KNN["max_workers"], N // KNN["min_queries_per_worker"]))
+    xt = torch.remainder(x.detach().to(torch.float64), L)
+    xt = torch.where(xt >= L, torch.zeros_like(xt), xt)  # remainder can round up to exactly L; cKDTree needs [0, L)
+    xn = xt.numpy()
     tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build for near-uniform data
-    _, nb = tree.query(xn, k=k_eff + 1, workers=workers)
-    nb = nb.reshape(N, k_eff + 1)
-    self_m = nb == np.arange(N)[:, None]
-    self_m[~self_m.any(axis=1), -1] = True  # self not returned (coincident particles): drop the farthest instead
-    return torch.from_numpy(nb[~self_m].reshape(N, k_eff)).to(x.device)
+    out = np.empty((N, k_eff), dtype=np.int64)
+
+    def query(s, e):
+        _, nb = tree.query(xn[s:e], k=k_eff + 1)
+        nb = nb.reshape(e - s, k_eff + 1)
+        self_m = nb == np.arange(s, e)[:, None]
+        self_m[~self_m.any(axis=1), -1] = True  # self not returned (coincident particles): drop the farthest
+        out[s:e] = nb[~self_m].reshape(e - s, k_eff)
+
+    n_workers = KNN["n_workers"] or torch.get_num_threads()
+    n_chunks = max(1, min(n_workers * KNN["chunks_per_worker"], N // KNN["min_chunk"]))
+    if n_workers <= 1 or n_chunks == 1:
+        query(0, N)
+    else:
+        bounds = [N * i // n_chunks for i in range(n_chunks + 1)]
+        list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))  # list() re-raises worker exceptions
+    return torch.from_numpy(out).to(x.device)
 
 
 def build_knn(x, L, k, r_cell=2.5, brute_below=1200):
