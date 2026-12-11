@@ -8,7 +8,6 @@ OUT_CSV right after the run, so a job that hits the time limit can simply be res
     python gen_threads.py --threads 64 --out prof_64 --profile   # plus a per-op profile (torch.profiler)
     python gen_threads.py --threads 64 --egnn_block 0 8192 16384 32768 --out blocks_64   # scan EGNN block sizes
     python gen_threads.py --threads 16 64 --row_gemm 0 1 --out rowgemm   # with/without row-chunked GEMMs
-    python gen_threads.py --threads 64 --knn_domains 0 1 --out knn_64    # k-NN: one global tree / domains
 Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
 """
 import argparse
@@ -74,8 +73,6 @@ def main():
                     help="particles per block of EGNN edge computations (fm_model_phys.EGNN_BLOCK); 0 = no blocking")
     ap.add_argument("--row_gemm", type=int, nargs="+", default=[1],
                     help="1/0: with/without row-chunked GEMMs (fm_model_phys.ROW_GEMM)")
-    ap.add_argument("--knn_domains", type=int, nargs="+", default=[1],
-                    help="1/0: k-NN with parallel per-domain trees / one global tree (fm_model_phys.KNN)")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -84,29 +81,26 @@ def main():
         old = pd.read_csv(a.out)
         blk = old.egnn_block if "egnn_block" in old.columns else [0] * len(old)
         rg = old.row_gemm if "row_gemm" in old.columns else [0] * len(old)
-        kd = old.knn_domains if "knn_domains" in old.columns else [0] * len(old)
-        done = set(zip(old.N, old.threads, old.rep, blk, rg, kd))
+        done = set(zip(old.N, old.threads, old.rep, blk, rg))
     model, fm = load_model(a.ckpt, a.code_dir)
     print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
 
-    for N, p, blk, rg, kd in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm, a.knn_domains):
-        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk, rg, kd) not in done]
-        tag = f"N={N} threads={p} egnn_block={blk} row_gemm={rg} knn_domains={kd}"
+    for N, p, blk, rg in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm):
+        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk, rg) not in done]
+        tag = f"N={N} threads={p} egnn_block={blk} row_gemm={rg}"
         if not todo:
             print(f"{tag}: done before")
             continue
         fm.EGNN_BLOCK["particles"] = blk
         if hasattr(fm, "ROW_GEMM"):
             fm.ROW_GEMM["on"] = bool(rg)
-        if "domain_min_n" in getattr(fm, "KNN", {}):
-            fm.KNN["domain_min_n"] = 20000 if kd else 0
         torch.set_num_threads(p)
         sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
         for rep in todo:
             c0, t0 = cpu_time(), time.perf_counter()
             sample(model, N, rep)
             t, cpu = time.perf_counter() - t0, cpu_time() - c0
-            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, row_gemm=rg, knn_domains=kd, t_gen_s=t, core_s=p * t, cpu_s=cpu,
+            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, row_gemm=rg, t_gen_s=t, core_s=p * t, cpu_s=cpu,
                        busy_cores=cpu / t, torch_threads=torch.get_num_threads(),
                        allowed_cpus=len(os.sched_getaffinity(0)),
                        T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)

@@ -86,20 +86,12 @@ def _cell_list_knn_single(x, L, k, r_cell):
 #             tensors (about 90x more candidate pairs than graph edges for k = 8 and r_cell = 2.5); that work is
 #             memory-bandwidth bound and does not scale with the number of threads.
 #   "cell"  : the original brute-force / cell-list path (as used in training, which ran on GPU).
-# For large N the box is split into g^3 domains (see _kdtree_knn_domains): each pool thread builds and queries a small
-# tree of one domain plus a halo, so that tree building also runs in parallel (one global tree takes ~20 ms to build
-# for N = 200k, serially, in every Euler step). The result is exact: rows whose k-th neighbour is not within the halo
-# are recomputed with one global tree. Otherwise (small N): one global periodic tree, built serially, with the queries
-# split into chunks on the pool. Both run on a persistent thread pool (cKDTree releases the GIL); scipy's own
-# workers= argument is not used: it starts new threads on every call.
+# The tree is built serially; the queries are split into chunks and run on a persistent thread pool (cKDTree.query
+# releases the GIL). scipy's own workers= argument is not used: it starts new threads on every call.
 #   n_workers        : pool size; None = torch.get_num_threads()
-#   chunks_per_worker: chunks per worker, for load balance (global tree)
+#   chunks_per_worker: chunks per worker, for load balance
 #   min_chunk        : minimum number of queries per chunk (bounds the per-chunk overhead for small N)
-#   domain_min_n     : use domains from this N on (0 = never)
-#   domains_per_worker: about this many domains per worker (g = ceil((domains_per_worker * n_workers)^(1/3)))
-#   halo             : halo width in units of the mean distance to the k-th neighbour of an ideal gas, (3k/(4 pi rho))^(1/3)
-KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 2, "min_chunk": 1024,
-       "domain_min_n": 20000, "domains_per_worker": 1.0, "halo": 1.75}
+KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 2, "min_chunk": 1024}
 _KNN_POOL = {"pool": None, "size": 0}
 
 
@@ -133,61 +125,6 @@ def _knn_pool(n):
     return _KNN_POOL["pool"]
 
 
-_SHIFTS27 = np.array([(i, j, l) for i in (-1, 0, 1) for j in (-1, 0, 1) for l in (-1, 0, 1)])
-
-
-def _kdtree_knn_domains(xn, L, k1, n_workers):
-    """k1 nearest neighbours (including the particle itself) of all particles xn: (N,3) in [0, L), with the box split
-    into g^3 cubic domains of width w. For each domain, one pool task builds a non-periodic tree of the particles
-    within distance h of the domain (taken from the 27 neighbouring domains, shifted into a local frame in which the
-    domain starts at h) and queries the domain's own particles. A neighbour within distance h of a particle in the
-    domain lies in that region, at its true minimum-image offset (since w + 2h <= L), and particles outside the region
-    are farther than h: rows whose k1-th distance is below h are exact. Returns (nb (N,k1), rows to recompute), or
-    None if the box is too small for g >= 3 domains of width >= h."""
-    N = xn.shape[0]
-    h = KNN["halo"] * (3 * k1 * L ** 3 / (4 * np.pi * N)) ** (1 / 3)
-    g = min(int(np.ceil((KNN["domains_per_worker"] * n_workers) ** (1 / 3))), int(L // h))
-    if g < 3:
-        return None
-    w = L / g
-    dc = np.minimum((xn * (g / L)).astype(np.int64), g - 1)
-    did = (dc[:, 0] * g + dc[:, 1]) * g + dc[:, 2]
-    order = np.argsort(did.astype(np.int16 if g ** 3 < 2 ** 15 else np.int32), kind="stable")  # radix sort for int16
-    start = np.concatenate([[0], np.cumsum(np.bincount(did, minlength=g ** 3))])
-    xs = xn[order]                                            # positions sorted by domain: domains are slices
-    nbs = np.empty((N, k1), dtype=np.int64)                   # neighbours, rows in sorted order
-    dk = np.empty(N)
-
-    def local(y, origin):  # y - origin mapped to [0, L) (inputs in [0, L)); faster than np.mod
-        y = y - origin
-        y += L * (y < 0)
-        y -= L * (y >= L)
-        return y
-
-    def task(c):
-        s, e = start[c], start[c + 1]
-        if s == e:
-            return
-        a = np.array([c // (g * g), (c // g) % g, c % g])
-        nbr = (((a + _SHIFTS27) % g) * np.array([g * g, g, 1])).sum(1)
-        origin = a * w - h                                    # local frame: the domain occupies [h, h + w)
-        y = local(np.concatenate([xs[start[j]:start[j + 1]] for j in nbr]), origin)
-        keep = np.flatnonzero((y < w + 2 * h).all(1))
-        if keep.size < k1:
-            dk[s:e] = np.inf
-            return
-        cand = np.concatenate([np.arange(start[j], start[j + 1]) for j in nbr])[keep]   # sorted-order indices
-        tree = cKDTree(y[keep], balanced_tree=False, compact_nodes=False)
-        d, j = tree.query(local(xs[s:e], origin), k=k1)
-        nbs[s:e] = cand[j.reshape(-1, k1)]
-        dk[s:e] = d.reshape(-1, k1)[:, -1]
-
-    list(_knn_pool(n_workers).map(task, range(g ** 3)))      # list() re-raises worker exceptions
-    nb = np.empty_like(nbs)
-    nb[order] = order[nbs]                                    # back to original row and particle indices
-    return nb, order[np.flatnonzero(dk >= h * (1 - 1e-9))]   # conservative margin for rounding at domain edges
-
-
 def _kdtree_knn_single(x, L, k):
     """Exact periodic k-NN for one configuration x: (N,3) on the CPU. Returns (N,k) indices sorted by distance."""
     N = x.shape[0]
@@ -195,32 +132,21 @@ def _kdtree_knn_single(x, L, k):
     xt = torch.remainder(x.detach().to(torch.float64), L)
     xt = torch.where(xt >= L, torch.zeros_like(xt), xt)  # remainder can round up to exactly L; cKDTree needs [0, L)
     xn = xt.numpy()
+    with torch.profiler.record_function("knn::tree_build"):   # labels make the scipy time visible in profiles
+        tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build, near-uniform data
+    nb = np.empty((N, k_eff + 1), dtype=np.int64)
+
+    def query(s, e):  # cKDTree.query releases the GIL; keep the GIL-holding work per chunk minimal
+        nb[s:e] = tree.query(xn[s:e], k=k_eff + 1)[1].reshape(e - s, k_eff + 1)
+
     n_workers = KNN["n_workers"] or torch.get_num_threads()
-
-    res = None
-    if n_workers > 1 and 0 < KNN["domain_min_n"] <= N:
-        with torch.profiler.record_function("knn::domains"):    # labels make the scipy time visible in profiles
-            res = _kdtree_knn_domains(xn, L, k_eff + 1, n_workers)
-    if res is not None:
-        nb, rows = res
-    else:
-        nb, rows = np.empty((N, k_eff + 1), dtype=np.int64), None
-    n = N if rows is None else rows.size
-    if n:   # global tree: all rows, or the few rows whose neighbours are not all within the halo
-        with torch.profiler.record_function("knn::tree_build"):
-            tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build, near-uniform data
-
-        def query(s, e):  # cKDTree.query releases the GIL; keep the GIL-holding work per chunk minimal
-            r = slice(s, e) if rows is None else rows[s:e]
-            nb[r] = tree.query(xn[r], k=k_eff + 1)[1].reshape(e - s, k_eff + 1)
-
-        n_chunks = max(1, min(n_workers * KNN["chunks_per_worker"], n // KNN["min_chunk"]))
-        with torch.profiler.record_function("knn::query"):
-            if n_workers <= 1 or n_chunks == 1:
-                query(0, n)
-            else:
-                bounds = [n * i // n_chunks for i in range(n_chunks + 1)]
-                list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))
+    n_chunks = max(1, min(n_workers * KNN["chunks_per_worker"], N // KNN["min_chunk"]))
+    with torch.profiler.record_function("knn::query"):
+        if n_workers <= 1 or n_chunks == 1:
+            query(0, N)
+        else:
+            bounds = [N * i // n_chunks for i in range(n_chunks + 1)]
+            list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))  # list() re-raises worker exceptions
 
     # Remove the particle itself: normally the first entry (distance 0). With coincident particles another index
     # can come first, and the particle can even be missing from its own list (then the farthest is dropped).
