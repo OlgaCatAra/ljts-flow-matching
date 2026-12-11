@@ -309,10 +309,9 @@ def _numba_knn_single(x, L, k):
     xn = torch.where(xt >= L, torch.zeros_like(xt), xt).numpy()     # remainder can round up to exactly L
     nc = max(1, int(L / (KNN["cell_occupancy"] * L ** 3 / N) ** (1 / 3)))
     out = np.empty((N, k_eff), dtype=np.int64)
-    n = min(KNN["n_workers"] or torch.get_num_threads(), numba.config.NUMBA_NUM_THREADS)
-    numba.set_num_threads(max(1, n))
-    # numba's worker threads inherit the affinity of the thread that starts them; with OMP_PROC_BIND the main thread
-    # is pinned to one core. Widen it to all CPUs of the process while the kernel runs (see _process_cpus).
+    # numba starts its thread pool in the first numba.set_num_threads or parallel call, and the pool (TBB in
+    # particular) sizes and places its workers from the affinity of the calling thread; with OMP_PROC_BIND the main
+    # thread is pinned to one core. Widen it to all CPUs of the process before any numba call, and restore it after.
     if "cpus" not in _NUMBA_CPUS:
         _NUMBA_CPUS["cpus"] = _process_cpus()
     cpus = _NUMBA_CPUS["cpus"]
@@ -320,6 +319,8 @@ def _numba_knn_single(x, L, k):
     if cpus:
         os.sched_setaffinity(0, cpus)
     try:
+        n = min(KNN["n_workers"] or torch.get_num_threads(), numba.config.NUMBA_NUM_THREADS)
+        numba.set_num_threads(max(1, n))
         with torch.profiler.record_function("knn::cell_sort"):
             order, start, xs = _nb_cell_sort(xn, float(L), nc)
         with torch.profiler.record_function("knn::numba"):
