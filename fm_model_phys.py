@@ -121,6 +121,7 @@ def _knn_pool(n):
         init = (lambda: os.sched_setaffinity(0, cpus)) if cpus else None
         _KNN_POOL["pool"] = ThreadPoolExecutor(max_workers=n, thread_name_prefix="knn", initializer=init)
         _KNN_POOL["size"] = n
+        _KNN_POOL["cpus"] = len(cpus) if cpus else None    # CPUs the pool threads may run on (diagnostics)
     return _KNN_POOL["pool"]
 
 
@@ -131,7 +132,8 @@ def _kdtree_knn_single(x, L, k):
     xt = torch.remainder(x.detach().to(torch.float64), L)
     xt = torch.where(xt >= L, torch.zeros_like(xt), xt)  # remainder can round up to exactly L; cKDTree needs [0, L)
     xn = xt.numpy()
-    tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build for near-uniform data
+    with torch.profiler.record_function("knn::tree_build"):   # labels make the scipy time visible in profiles
+        tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build, near-uniform data
     out = np.empty((N, k_eff), dtype=np.int64)
 
     def query(s, e):
@@ -143,11 +145,12 @@ def _kdtree_knn_single(x, L, k):
 
     n_workers = KNN["n_workers"] or torch.get_num_threads()
     n_chunks = max(1, min(n_workers * KNN["chunks_per_worker"], N // KNN["min_chunk"]))
-    if n_workers <= 1 or n_chunks == 1:
-        query(0, N)
-    else:
-        bounds = [N * i // n_chunks for i in range(n_chunks + 1)]
-        list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))  # list() re-raises worker exceptions
+    with torch.profiler.record_function("knn::query"):
+        if n_workers <= 1 or n_chunks == 1:
+            query(0, N)
+        else:
+            bounds = [N * i // n_chunks for i in range(n_chunks + 1)]
+            list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))  # list() re-raises worker exceptions
     return torch.from_numpy(out).to(x.device)
 
 

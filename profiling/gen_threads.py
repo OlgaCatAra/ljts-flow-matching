@@ -41,7 +41,7 @@ def load_model(ckpt, code_dir):
     cfg = json.load(open(os.path.join(os.path.dirname(ckpt), "config.json")))
     model = fm.build_fm(cfg)
     model.load_state_dict(c.get("model_state_dict", c))
-    return model.eval()
+    return model.eval(), fm
 
 
 def sample(model, N, seed):
@@ -73,7 +73,7 @@ def main():
     if os.path.exists(a.out):
         old = pd.read_csv(a.out)
         done = set(zip(old.N, old.threads, old.rep))
-    model = load_model(a.ckpt, a.code_dir)
+    model, fm = load_model(a.ckpt, a.code_dir)
     print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
 
     for N in a.N:
@@ -95,9 +95,15 @@ def main():
                 print(f"N={N} threads={p} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
                 if a.profile:
                     from torch.profiler import profile, ProfilerActivity
-                    with profile(activities=[ProfilerActivity.CPU]) as prof:
+                    t0 = time.perf_counter()
+                    with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
                         sample(model, N, rep)
+                    pool = getattr(fm, "_KNN_POOL", {})
+                    print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN pool: {pool.get('size')} threads "
+                          f"on {pool.get('cpus')} CPUs", flush=True)
                     print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)
+                    print(prof.key_averages(group_by_input_shape=True).table(
+                        sort_by="self_cpu_time_total", row_limit=25, max_shapes_column_width=60), flush=True)
 
 
 if __name__ == "__main__":
