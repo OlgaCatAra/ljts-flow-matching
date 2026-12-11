@@ -1,0 +1,98 @@
+"""DIAGNOSTIC ONLY. Thread scan of the surrogate-model generation: wall time of model.sample vs number of threads.
+
+For each N and thread count: one untimed warm-up sample, then REPS timed samples. One row per run is appended to
+OUT_CSV right after the run, so a job that hits the time limit can simply be resubmitted (finished runs are skipped).
+
+    python gen_threads.py                                   # defaults below
+    python gen_threads.py --N 202612 --threads 1 8 32 --reps 1
+Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
+"""
+import argparse
+import importlib.util
+import json
+import os
+import resource
+import sys
+import time
+
+import pandas as pd
+import torch
+
+# ---------------- SETTINGS ----------------
+#RUNS2 = "/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/profiling"
+RUNS="/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/old"
+CKPT = f"/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/out/allmatch_scratch/model_490.pt"
+CODE_DIR = "/data/dust/group/it/dma_hpc_rg/user_scratch/olga/Code/EGNN2/tunning/runs2/profiling"                     # folder with the fm_model_phys.py that matches the checkpoint
+N_LIST = [200000]
+THREADS = [2, 8, 16, 32, 64]
+REPS = 1
+T_STAR, RHO_STAR = 1.0, 0.8          # state point (the cost depends on it only through the density)
+STEPS = 10                           # Euler steps, as in production
+WARMUP_N = 500
+OUT_CSV = "thread_probe3/gen_threads_runs.csv"
+# ------------------------------------------
+
+
+def load_model(ckpt, code_dir):
+    sys.path.insert(0, code_dir)
+    spec = importlib.util.spec_from_file_location("fm_model_phys", os.path.join(code_dir, "fm_model_phys.py"))
+    fm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fm)
+    c = torch.load(ckpt, map_location="cpu", weights_only=False)
+    cfg = json.load(open(os.path.join(os.path.dirname(ckpt), "config.json")))
+    model = fm.build_fm(cfg)
+    model.load_state_dict(c.get("model_state_dict", c))
+    return model.eval()
+
+
+def sample(model, N, seed):
+    torch.manual_seed(seed)
+    L = (N / RHO_STAR) ** (1 / 3)
+    with torch.no_grad():
+        model.sample(N, torch.tensor([T_STAR, RHO_STAR]), L, n_samples=1, steps=STEPS, solver="euler")
+
+
+def cpu_time():
+    r = resource.getrusage(resource.RUSAGE_SELF)          # user + system time of all threads of this process
+    return r.ru_utime + r.ru_stime
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--N", type=int, nargs="+", default=N_LIST)
+    ap.add_argument("--threads", type=int, nargs="+", default=THREADS)
+    ap.add_argument("--reps", type=int, default=REPS)
+    ap.add_argument("--ckpt", default=CKPT)
+    ap.add_argument("--code_dir", default=CODE_DIR)
+    ap.add_argument("--out", default=OUT_CSV)
+    a = ap.parse_args()
+
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    done = set()
+    if os.path.exists(a.out):
+        old = pd.read_csv(a.out)
+        done = set(zip(old.N, old.threads, old.rep))
+    model = load_model(a.ckpt, a.code_dir)
+    print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
+
+    for N in a.N:
+        for p in a.threads:
+            todo = [r for r in range(1, a.reps + 1) if (N, p, r) not in done]
+            if not todo:
+                print(f"N={N} threads={p}: done before")
+                continue
+            torch.set_num_threads(p)
+            sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
+            for rep in todo:
+                c0, t0 = cpu_time(), time.perf_counter()
+                sample(model, N, rep)
+                t, cpu = time.perf_counter() - t0, cpu_time() - c0
+                row = dict(N=N, threads=p, rep=rep, t_gen_s=t, core_s=p * t, cpu_s=cpu, busy_cores=cpu / t,
+                           torch_threads=torch.get_num_threads(), allowed_cpus=len(os.sched_getaffinity(0)),
+                           T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
+                pd.DataFrame([row]).to_csv(a.out, mode="a", header=not os.path.exists(a.out), index=False)
+                print(f"N={N} threads={p} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
