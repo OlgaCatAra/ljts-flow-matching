@@ -5,6 +5,7 @@ OUT_CSV right after the run, so a job that hits the time limit can simply be res
 
     python gen_threads.py                                   # defaults below
     python gen_threads.py --N 202612 --threads 1 8 32 --reps 1
+    python gen_threads.py --threads 64 --out prof_64 --profile   # plus a per-op profile (torch.profiler)
 Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
 """
 import argparse
@@ -63,6 +64,8 @@ def main():
     ap.add_argument("--ckpt", default=CKPT)
     ap.add_argument("--code_dir", default=CODE_DIR)
     ap.add_argument("--out", default=OUT_CSV)
+    ap.add_argument("--profile", action="store_true",
+                    help="after each timed run, profile one more sample and print the per-op table")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -90,6 +93,11 @@ def main():
                            T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
                 pd.DataFrame([row]).to_csv(a.out, mode="a", header=not os.path.exists(a.out), index=False)
                 print(f"N={N} threads={p} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
+                if a.profile:
+                    from torch.profiler import profile, ProfilerActivity
+                    with profile(activities=[ProfilerActivity.CPU]) as prof:
+                        sample(model, N, rep)
+                    print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)
 
 
 if __name__ == "__main__":
