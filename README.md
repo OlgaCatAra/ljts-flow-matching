@@ -158,10 +158,10 @@ T_\mathrm{conf} = \frac{\sum_i |\nabla_i U|^2}{\sum_i \nabla_i^2 U} = \frac{\sum
 equals the kinetic temperature for a Boltzmann-distributed configuration. For the truncated potential the force is discontinuous at $r_c$, so $\nabla^2 U$ contains a $\delta$-shell, approximated by a shell of width $\Delta = 0.05\sigma$:
 
 ```math
-\sum_i \nabla_i^2 U \approx \sum_i\sum_{j\neq i}\mathbf{1}\!\left[r_{ij}<r_c\right]\left(528\,r_{ij}^{-14} - 120\,r_{ij}^{-8}\right) - u'(r_c)\,\frac{n_\mathrm{shell}}{\Delta},
+\sum_i \nabla_i^2 U \approx \sum_i\sum_{j\neq i}\mathbf{1}\!\left[r_{ij} \lt r_c\right]\left(528\,r_{ij}^{-14} - 120\,r_{ij}^{-8}\right) - u'(r_c)\,\frac{n_\mathrm{shell}}{\Delta},
 ```
 
-with $n_\mathrm{shell} = \sum_{i,j}\mathbf{1}[r_c-\Delta \le r_{ij} < r_c]$ and $u'(r_c) = -48r_c^{-13} + 24r_c^{-7} > 0$. $k=64$ neighbours are used so that the sphere of radius $r_c$ is covered at the densities considered. The target is the conditioning temperature $T^{\ast}$, and the loss is a Huber function with threshold $\delta = 0.1$ on the log-ratio:
+with $n_\mathrm{shell} = \sum_{i,j}\mathbf{1}[r_c-\Delta \le r_{ij} \lt r_c]$ and $u'(r_c) = -48\,r_c^{-13} + 24\,r_c^{-7} \gt 0$. $k=64$ neighbours are used so that the sphere of radius $r_c$ is covered at the densities considered. The target is the conditioning temperature $T^{\ast}$, and the loss is a Huber function with threshold $\delta = 0.1$ on the log-ratio:
 
 ```math
 \mathcal{L}_{T_\mathrm{conf}} = h_{0.1}\!\left(\ln\hat T_\mathrm{conf} - \ln T^{\ast}\right).
