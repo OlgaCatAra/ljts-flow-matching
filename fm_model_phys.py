@@ -91,7 +91,7 @@ def _cell_list_knn_single(x, L, k, r_cell):
 #   n_workers        : pool size; None = torch.get_num_threads()
 #   chunks_per_worker: chunks per worker, for load balance
 #   min_chunk        : minimum number of queries per chunk (bounds the per-chunk overhead for small N)
-KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 4, "min_chunk": 1024}
+KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 2, "min_chunk": 1024}
 _KNN_POOL = {"pool": None, "size": 0}
 
 
@@ -134,14 +134,10 @@ def _kdtree_knn_single(x, L, k):
     xn = xt.numpy()
     with torch.profiler.record_function("knn::tree_build"):   # labels make the scipy time visible in profiles
         tree = cKDTree(xn, boxsize=L, balanced_tree=False, compact_nodes=False)  # fastest build, near-uniform data
-    out = np.empty((N, k_eff), dtype=np.int64)
+    nb = np.empty((N, k_eff + 1), dtype=np.int64)
 
-    def query(s, e):
-        _, nb = tree.query(xn[s:e], k=k_eff + 1)
-        nb = nb.reshape(e - s, k_eff + 1)
-        self_m = nb == np.arange(s, e)[:, None]
-        self_m[~self_m.any(axis=1), -1] = True  # self not returned (coincident particles): drop the farthest
-        out[s:e] = nb[~self_m].reshape(e - s, k_eff)
+    def query(s, e):  # cKDTree.query releases the GIL; keep the GIL-holding work per chunk minimal
+        nb[s:e] = tree.query(xn[s:e], k=k_eff + 1)[1].reshape(e - s, k_eff + 1)
 
     n_workers = KNN["n_workers"] or torch.get_num_threads()
     n_chunks = max(1, min(n_workers * KNN["chunks_per_worker"], N // KNN["min_chunk"]))
@@ -151,7 +147,14 @@ def _kdtree_knn_single(x, L, k):
         else:
             bounds = [N * i // n_chunks for i in range(n_chunks + 1)]
             list(_knn_pool(n_workers).map(query, bounds[:-1], bounds[1:]))  # list() re-raises worker exceptions
-    return torch.from_numpy(out).to(x.device)
+
+    # Remove the particle itself: normally the first entry (distance 0). With coincident particles another index
+    # can come first, and the particle can even be missing from its own list (then the farthest is dropped).
+    out = torch.from_numpy(nb)[:, 1:].contiguous()            # parallel copy
+    for r in np.flatnonzero(nb[:, 0] != np.arange(N)):         # rare
+        row = nb[r]
+        out[r] = torch.from_numpy(row[row != r][:k_eff])
+    return out.to(x.device)
 
 
 def build_knn(x, L, k, r_cell=2.5, brute_below=1200):
@@ -569,25 +572,27 @@ class EGNNField(nn.Module):
           - the first linear layer of each edge MLP, W [h_i, h_j, e_ij] + b, is split as
             (W_i h_i + b) + (W_j h)_j + W_e e_ij: the node terms are computed once per particle and gathered, so the
             (B,N,k,2*dim+n_edge) concatenation is never formed;
-          - the geometry (d_ij, |d_ij|, edge features) is computed once per call, since x is fixed within a call, and
-            the edge-feature terms of all layers come from one matrix product;
-          - scalar_weight and msg_gate are evaluated with one matrix product; in the last layer the node update
-            (msg_gate, update_feat) is skipped, since it does not affect v;
+          - the geometry (d_ij, |d_ij|, edge features) is computed once per call, since x is fixed within a call;
+          - neighbour rows are gathered with index_select (whole rows; on CPU much faster than t[bidx, idx]);
+          - without autograd, W_e e_ij is accumulated in place into the gathered W_j h_j by the matrix product;
+          - scalar_weight and msg_gate are evaluated with one matrix product with two outputs; in the last layer the
+            node update (msg_gate, update_feat) is skipped, since it does not affect v, and the gate column is
+            replaced by zeros (a one-column product runs as a single-threaded matrix-vector product in MKL);
           - without autograd (sampling), activations and the gate product are applied in place."""
         B, N, _ = x.shape
         D = self.hidden_features_dim
         F_ = torch.nn.functional
         inplace = not torch.is_grad_enabled()
         idx = build_knn(x, L, self.k)  # (B,N,k) neighbours
-        bidx = torch.arange(B, device=x.device).view(B, 1, 1)
+        kk = idx.shape[-1]
+        flat = (idx + N * torch.arange(B, device=x.device).view(B, 1, 1)).reshape(-1)   # rows of (B*N, .) tensors
 
         # geometry, fixed within one call
-        d = x.unsqueeze(2) - x[bidx, idx]                      # (B,N,k,3)
+        d = x.unsqueeze(2) - x.reshape(B * N, 3).index_select(0, flat).view(B, N, kk, 3)   # (B,N,k,3)
         d = d - L * torch.round(d / L)                          # minimum image
         dist = torch.linalg.norm(d, dim=-1)                     # (B,N,k)
         direction = d / (dist.unsqueeze(-1) + 1.0)              # (x_i - x_j) / (d_ij + 1)
-        W_e = torch.cat([mlp[0].weight[:, 2 * D:] for mlp in self.edge_msg], dim=0)   # (n_mp*D, n_edge)
-        e_proj = torch.matmul(self._edge_feat(dist), W_e.T)    # (B,N,k,n_mp*D)
+        ef = self._edge_feat(dist).reshape(B * N * kk, -1)      # (B*N*k, n_edge)
 
         temb = self._time_feat(t)      # (B, dim)
         cemb = self.c_mlp(cond)        # (B, dim)
@@ -600,22 +605,27 @@ class EGNNField(nn.Module):
         for l in range(self.n_mp):
             lin1, lin2 = self.edge_msg[l][0], self.edge_msg[l][2]
 
-            # node terms of the first edge layer: [W_i h + b, W_j h]
-            W_ij = torch.cat([lin1.weight[:, :D], lin1.weight[:, D:2 * D]], dim=0)  # (2*dim, dim)
-            hp = torch.matmul(h, W_ij.T)                        # (B,N,2*dim)
-            pre = hp[..., D:][bidx, idx]                        # (B,N,k,dim) W_j h_j, gathered (new tensor)
-            e_l = e_proj[..., l * D:(l + 1) * D]
-            h_i = (hp[..., :D] + lin1.bias).unsqueeze(2)        # (B,N,1,dim)
-            pre = pre.add_(e_l).add_(h_i) if inplace else pre + e_l + h_i
+            # first edge layer: (W_i h_i + b) + (W_j h)_j + W_e e_ij
+            W = lin1.weight                                     # (dim, 2*dim + n_edge)
+            h2 = h.reshape(B * N, D)
+            h_i = torch.addmm(lin1.bias, h2, W[:, :D].T).view(B, N, 1, D)
+            h_j = torch.mm(h2, W[:, D:2 * D].T)                 # (B*N, dim), contiguous rows for the gather
+            pre = h_j.index_select(0, flat)                     # (B*N*k, dim) new tensor
+            if inplace:
+                pre = pre.addmm_(ef, W[:, 2 * D:].T).view(B, N, kk, D).add_(h_i)
+            else:
+                pre = torch.addmm(pre, ef, W[:, 2 * D:].T).view(B, N, kk, D) + h_i
             m = F_.silu(lin2(F_.silu(pre, inplace=inplace)), inplace=inplace)   # (B,N,k,dim) message
 
-            # The node update of the last layer does not affect v: skip msg_gate and update_feat there.
+            # scalar_weight and msg_gate in one product: (B,N,k,2). The node update of the last layer does not
+            # affect v, so its gate is not needed there: a zero column keeps the product at two outputs.
             last = l == self.n_mp - 1
+            w_s, b_s = self.scalar_weight[l].weight, self.scalar_weight[l].bias
             if last:
-                heads = self.scalar_weight[l](m)                # (B,N,k,1)
-            else:  # scalar_weight and msg_gate in one product: (B,N,k,2)
-                heads = F_.linear(m, torch.cat([self.scalar_weight[l].weight, self.msg_gate[l].weight], dim=0),
-                                  torch.cat([self.scalar_weight[l].bias, self.msg_gate[l].bias], dim=0))
+                w_g, b_g = torch.zeros_like(w_s), torch.zeros_like(b_s)
+            else:
+                w_g, b_g = self.msg_gate[l].weight, self.msg_gate[l].bias
+            heads = F_.linear(m, torch.cat([w_s, w_g], dim=0), torch.cat([b_s, b_g], dim=0))
 
             # equivariant velocity contribution: scalar weight times (x_i - x_j) / (d_ij + 1)
             v = v + (heads[..., :1] * direction).sum(dim=2)
