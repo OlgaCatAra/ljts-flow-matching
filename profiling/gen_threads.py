@@ -6,10 +6,12 @@ OUT_CSV right after the run, so a job that hits the time limit can simply be res
     python gen_threads.py                                   # defaults below
     python gen_threads.py --N 202612 --threads 1 8 32 --reps 1
     python gen_threads.py --threads 64 --out prof_64 --profile   # plus a per-op profile (torch.profiler)
+    python gen_threads.py --threads 64 --egnn_block 0 8192 16384 32768 --out blocks_64   # scan EGNN block sizes
 Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
 """
 import argparse
 import importlib.util
+import itertools
 import json
 import os
 import resource
@@ -66,44 +68,48 @@ def main():
     ap.add_argument("--out", default=OUT_CSV)
     ap.add_argument("--profile", action="store_true",
                     help="after each timed run, profile one more sample and print the per-op table")
+    ap.add_argument("--egnn_block", type=int, nargs="+", default=[0],
+                    help="particles per block of EGNN edge computations (fm_model_phys.EGNN_BLOCK); 0 = no blocking")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     done = set()
     if os.path.exists(a.out):
         old = pd.read_csv(a.out)
-        done = set(zip(old.N, old.threads, old.rep))
+        blk = old.egnn_block if "egnn_block" in old.columns else [0] * len(old)
+        done = set(zip(old.N, old.threads, old.rep, blk))
     model, fm = load_model(a.ckpt, a.code_dir)
     print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
 
-    for N in a.N:
-        for p in a.threads:
-            todo = [r for r in range(1, a.reps + 1) if (N, p, r) not in done]
-            if not todo:
-                print(f"N={N} threads={p}: done before")
-                continue
-            torch.set_num_threads(p)
-            sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
-            for rep in todo:
-                c0, t0 = cpu_time(), time.perf_counter()
-                sample(model, N, rep)
-                t, cpu = time.perf_counter() - t0, cpu_time() - c0
-                row = dict(N=N, threads=p, rep=rep, t_gen_s=t, core_s=p * t, cpu_s=cpu, busy_cores=cpu / t,
-                           torch_threads=torch.get_num_threads(), allowed_cpus=len(os.sched_getaffinity(0)),
-                           T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
-                pd.DataFrame([row]).to_csv(a.out, mode="a", header=not os.path.exists(a.out), index=False)
-                print(f"N={N} threads={p} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
-                if a.profile:
-                    from torch.profiler import profile, ProfilerActivity
-                    t0 = time.perf_counter()
-                    with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
-                        sample(model, N, rep)
-                    pool = getattr(fm, "_KNN_POOL", {})
-                    print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN pool: {pool.get('size')} threads "
-                          f"on {pool.get('cpus')} CPUs", flush=True)
-                    print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)
-                    print(prof.key_averages(group_by_input_shape=True).table(
-                        sort_by="self_cpu_time_total", row_limit=25, max_shapes_column_width=60), flush=True)
+    for N, p, blk in itertools.product(a.N, a.threads, a.egnn_block):
+        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk) not in done]
+        if not todo:
+            print(f"N={N} threads={p} egnn_block={blk}: done before")
+            continue
+        fm.EGNN_BLOCK["particles"] = blk
+        torch.set_num_threads(p)
+        sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
+        for rep in todo:
+            c0, t0 = cpu_time(), time.perf_counter()
+            sample(model, N, rep)
+            t, cpu = time.perf_counter() - t0, cpu_time() - c0
+            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, t_gen_s=t, core_s=p * t, cpu_s=cpu,
+                       busy_cores=cpu / t, torch_threads=torch.get_num_threads(),
+                       allowed_cpus=len(os.sched_getaffinity(0)),
+                       T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
+            pd.DataFrame([row]).to_csv(a.out, mode="a", header=not os.path.exists(a.out), index=False)
+            print(f"N={N} threads={p} egnn_block={blk} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
+            if a.profile:
+                from torch.profiler import profile, ProfilerActivity
+                t0 = time.perf_counter()
+                with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
+                    sample(model, N, rep)
+                pool = getattr(fm, "_KNN_POOL", {})
+                print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN pool: {pool.get('size')} threads "
+                      f"on {pool.get('cpus')} CPUs", flush=True)
+                print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)
+                print(prof.key_averages(group_by_input_shape=True).table(
+                    sort_by="self_cpu_time_total", row_limit=25, max_shapes_column_width=60), flush=True)
 
 
 if __name__ == "__main__":

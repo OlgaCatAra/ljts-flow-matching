@@ -469,6 +469,13 @@ def uniform_prior(B, N, L, device, dtype=torch.float32, generator=None):
 # ======================================================================================================================
 # EGNN velocity field  v_theta(x, t, cond)
 # ======================================================================================================================
+# Without autograd, the edge computations of each layer can run in blocks of this many consecutive particles
+# (0 = one block, the default). With k = 8 and dim = 64, a block of 16384 particles has about 34 MB of temporaries,
+# which can stay in cache through the whole edge MLP instead of streaming 400+ MB tensors through main memory
+# (N = 200k). Whether this pays off depends on the machine (it is slower on an Apple M4); results are identical.
+EGNN_BLOCK = {"particles": 0}
+
+
 class EGNNField(nn.Module):
     def __init__(self, hidden_features_dim=96, cond_in=2, n_mp=4, k=24, n_rbf=16, rbf_max=2.5,
                  edge_feat="rbf", time_embd="sinusoidal", learn_rbf=False,
@@ -578,66 +585,90 @@ class EGNNField(nn.Module):
           - scalar_weight and msg_gate are evaluated with one matrix product with two outputs; in the last layer the
             node update (msg_gate, update_feat) is skipped, since it does not affect v, and the gate column is
             replaced by zeros (a one-column product runs as a single-threaded matrix-vector product in MKL);
-          - without autograd (sampling), activations and the gate product are applied in place."""
+          - without autograd (sampling), activations and the gate product are applied in place, and the edge
+            computations run in blocks of EGNN_BLOCK["particles"] particles, so that their temporaries stay in cache.
+        Particles and configurations are flattened to B*N rows; edges of particle r are rows r*k ... r*k + k-1."""
         B, N, _ = x.shape
-        D = self.hidden_features_dim
-        F_ = torch.nn.functional
+        BN, D = B * N, self.hidden_features_dim
         inplace = not torch.is_grad_enabled()
         idx = build_knn(x, L, self.k)  # (B,N,k) neighbours
         kk = idx.shape[-1]
         flat = (idx + N * torch.arange(B, device=x.device).view(B, 1, 1)).reshape(-1)   # rows of (B*N, .) tensors
 
         # geometry, fixed within one call
-        d = x.unsqueeze(2) - x.reshape(B * N, 3).index_select(0, flat).view(B, N, kk, 3)   # (B,N,k,3)
+        d = x.reshape(BN, 1, 3) - x.reshape(BN, 3).index_select(0, flat).view(BN, kk, 3)   # (B*N,k,3)
         d = d - L * torch.round(d / L)                          # minimum image
-        dist = torch.linalg.norm(d, dim=-1)                     # (B,N,k)
+        dist = torch.linalg.norm(d, dim=-1)                     # (B*N,k)
         direction = d / (dist.unsqueeze(-1) + 1.0)              # (x_i - x_j) / (d_ij + 1)
-        ef = self._edge_feat(dist).reshape(B * N * kk, -1)      # (B*N*k, n_edge)
+        ef = self._edge_feat(dist).reshape(BN * kk, -1)         # (B*N*k, n_edge)
 
         temb = self._time_feat(t)      # (B, dim)
         cemb = self.c_mlp(cond)        # (B, dim)
 
         # identical initial features for all particles: embedding of flow time + thermodynamic state
         g = (temb + cemb).unsqueeze(1)                          # (B,1,dim)
-        h = self.node0(torch.cat([g, torch.zeros_like(g)], dim=-1)).expand(B, N, D)
+        h = self.node0(torch.cat([g, torch.zeros_like(g)], dim=-1)).expand(B, N, D).reshape(BN, D)
 
-        v = torch.zeros_like(x)  # (B,N,3) velocity accumulator
+        blk = EGNN_BLOCK["particles"] if inplace else 0
+        blocks = [(s, min(s + blk, BN)) for s in range(0, BN, blk)] if 0 < blk < BN else [(0, BN)]
+
+        v = torch.zeros_like(x).reshape(BN, 3)  # velocity accumulator
         for l in range(self.n_mp):
-            lin1, lin2 = self.edge_msg[l][0], self.edge_msg[l][2]
-
-            # first edge layer: (W_i h_i + b) + (W_j h)_j + W_e e_ij
-            W = lin1.weight                                     # (dim, 2*dim + n_edge)
-            h2 = h.reshape(B * N, D)
-            h_i = torch.addmm(lin1.bias, h2, W[:, :D].T).view(B, N, 1, D)
-            h_j = torch.mm(h2, W[:, D:2 * D].T)                 # (B*N, dim), contiguous rows for the gather
-            pre = h_j.index_select(0, flat)                     # (B*N*k, dim) new tensor
-            if inplace:
-                pre = pre.addmm_(ef, W[:, 2 * D:].T).view(B, N, kk, D).add_(h_i)
-            else:
-                pre = torch.addmm(pre, ef, W[:, 2 * D:].T).view(B, N, kk, D) + h_i
-            m = F_.silu(lin2(F_.silu(pre, inplace=inplace)), inplace=inplace)   # (B,N,k,dim) message
-
-            # scalar_weight and msg_gate in one product: (B,N,k,2). The node update of the last layer does not
-            # affect v, so its gate is not needed there: a zero column keeps the product at two outputs.
+            lin1 = self.edge_msg[l][0]
             last = l == self.n_mp - 1
-            w_s, b_s = self.scalar_weight[l].weight, self.scalar_weight[l].bias
-            if last:
-                w_g, b_g = torch.zeros_like(w_s), torch.zeros_like(b_s)
-            else:
-                w_g, b_g = self.msg_gate[l].weight, self.msg_gate[l].bias
-            heads = F_.linear(m, torch.cat([w_s, w_g], dim=0), torch.cat([b_s, b_g], dim=0))
 
-            # equivariant velocity contribution: scalar weight times (x_i - x_j) / (d_ij + 1)
-            v = v + (heads[..., :1] * direction).sum(dim=2)
+            # node terms of the first edge layer, for all particles: W_i h_i + b and W_j h_j
+            h_i = torch.addmm(lin1.bias, h, lin1.weight[:, :D].T)           # (B*N, dim)
+            h_j = torch.mm(h, lin1.weight[:, D:2 * D].T)                     # (B*N, dim), rows gathered per edge
+
+            # scalar_weight and msg_gate in one product with two outputs. The node update of the last layer does not
+            # affect v, so its gate is not needed there: a zero column keeps the product at two outputs.
+            w_s, b_s = self.scalar_weight[l].weight, self.scalar_weight[l].bias
+            w_g, b_g = ((torch.zeros_like(w_s), torch.zeros_like(b_s)) if last
+                        else (self.msg_gate[l].weight, self.msg_gate[l].bias))
+            w_h, b_h = torch.cat([w_s, w_g], dim=0), torch.cat([b_s, b_g], dim=0)
+
+            if len(blocks) == 1:
+                dv, m_agg = self._edge_block(l, 0, BN, h_i, h_j, flat, ef, direction, w_h, b_h, last, inplace)
+            else:
+                dv = v.new_empty(BN, 3)
+                m_agg = None if last else h.new_empty(BN, D)
+                for s, e in blocks:
+                    dv_b, m_b = self._edge_block(l, s, e, h_i, h_j, flat, ef, direction, w_h, b_h, last, inplace)
+                    dv[s:e] = dv_b
+                    if not last:
+                        m_agg[s:e] = m_b
+            v = v + dv
 
             if not last:
-                gate = torch.sigmoid(heads[..., 1:])            # (B,N,k,1)
-                m_agg = (m.mul_(gate) if inplace else gate * m).sum(dim=2)
                 h = h + self.update_feat[l](torch.cat([h, m_agg], dim=-1))  # residual node update
 
-            if self.substract_mean_v: v = v - v.mean(dim=1, keepdim=True)  # zero-mean projection
+            if self.substract_mean_v:  # zero-mean projection, per configuration
+                v = (v.view(B, N, 3) - v.view(B, N, 3).mean(dim=1, keepdim=True)).reshape(BN, 3)
 
-        return v
+        return v.view(B, N, 3)
+
+    def _edge_block(self, l, s, e, h_i, h_j, flat, ef, direction, w_h, b_h, last, inplace):
+        """Edge MLP of layer l for the particles (rows) s:e. Returns their velocity contribution (e-s, 3) and,
+        unless last, their gated message sums (e-s, dim)."""
+        F_ = torch.nn.functional
+        D, kk = h_i.shape[1], direction.shape[1]
+        lin1, lin2 = self.edge_msg[l][0], self.edge_msg[l][2]
+        W_e = lin1.weight[:, 2 * D:].T                          # (n_edge, dim)
+        pre = h_j.index_select(0, flat[s * kk:e * kk])          # ((e-s)*k, dim) W_j h_j, new tensor
+        if inplace:
+            pre = pre.addmm_(ef[s * kk:e * kk], W_e).view(e - s, kk, D).add_(h_i[s:e].unsqueeze(1))
+        else:
+            pre = torch.addmm(pre, ef[s * kk:e * kk], W_e).view(e - s, kk, D) + h_i[s:e].unsqueeze(1)
+        m = F_.silu(lin2(F_.silu(pre, inplace=inplace)), inplace=inplace)    # (e-s, k, dim) messages
+        heads = F_.linear(m, w_h, b_h)                          # (e-s, k, 2)
+
+        # equivariant velocity contribution: scalar weight times (x_i - x_j) / (d_ij + 1)
+        dv = (heads[..., :1] * direction[s:e]).sum(dim=1)
+        if last:
+            return dv, None
+        gate = torch.sigmoid(heads[..., 1:])
+        return dv, (m.mul_(gate) if inplace else gate * m).sum(dim=1)
 
 
 # ======================================================================================================================
