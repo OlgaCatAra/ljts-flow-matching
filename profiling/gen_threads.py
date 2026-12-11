@@ -7,6 +7,7 @@ OUT_CSV right after the run, so a job that hits the time limit can simply be res
     python gen_threads.py --N 202612 --threads 1 8 32 --reps 1
     python gen_threads.py --threads 64 --out prof_64 --profile   # plus a per-op profile (torch.profiler)
     python gen_threads.py --threads 64 --egnn_block 0 8192 16384 32768 --out blocks_64   # scan EGNN block sizes
+    python gen_threads.py --threads 16 64 --row_gemm 0 1 --out rowgemm   # with/without row-chunked GEMMs
 Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
 """
 import argparse
@@ -70,6 +71,8 @@ def main():
                     help="after each timed run, profile one more sample and print the per-op table")
     ap.add_argument("--egnn_block", type=int, nargs="+", default=[0],
                     help="particles per block of EGNN edge computations (fm_model_phys.EGNN_BLOCK); 0 = no blocking")
+    ap.add_argument("--row_gemm", type=int, nargs="+", default=[1],
+                    help="1/0: with/without row-chunked GEMMs (fm_model_phys.ROW_GEMM)")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -77,28 +80,32 @@ def main():
     if os.path.exists(a.out):
         old = pd.read_csv(a.out)
         blk = old.egnn_block if "egnn_block" in old.columns else [0] * len(old)
-        done = set(zip(old.N, old.threads, old.rep, blk))
+        rg = old.row_gemm if "row_gemm" in old.columns else [0] * len(old)
+        done = set(zip(old.N, old.threads, old.rep, blk, rg))
     model, fm = load_model(a.ckpt, a.code_dir)
     print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
 
-    for N, p, blk in itertools.product(a.N, a.threads, a.egnn_block):
-        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk) not in done]
+    for N, p, blk, rg in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm):
+        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk, rg) not in done]
+        tag = f"N={N} threads={p} egnn_block={blk} row_gemm={rg}"
         if not todo:
-            print(f"N={N} threads={p} egnn_block={blk}: done before")
+            print(f"{tag}: done before")
             continue
         fm.EGNN_BLOCK["particles"] = blk
+        if hasattr(fm, "ROW_GEMM"):
+            fm.ROW_GEMM["on"] = bool(rg)
         torch.set_num_threads(p)
         sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
         for rep in todo:
             c0, t0 = cpu_time(), time.perf_counter()
             sample(model, N, rep)
             t, cpu = time.perf_counter() - t0, cpu_time() - c0
-            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, t_gen_s=t, core_s=p * t, cpu_s=cpu,
+            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, row_gemm=rg, t_gen_s=t, core_s=p * t, cpu_s=cpu,
                        busy_cores=cpu / t, torch_threads=torch.get_num_threads(),
                        allowed_cpus=len(os.sched_getaffinity(0)),
                        T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
             pd.DataFrame([row]).to_csv(a.out, mode="a", header=not os.path.exists(a.out), index=False)
-            print(f"N={N} threads={p} egnn_block={blk} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
+            print(f"{tag} rep={rep}: {t:.2f} s, busy cores {cpu / t:.1f}", flush=True)
             if a.profile:
                 from torch.profiler import profile, ProfilerActivity
                 t0 = time.perf_counter()

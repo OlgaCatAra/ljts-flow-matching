@@ -475,6 +475,50 @@ def uniform_prior(B, N, L, device, dtype=torch.float32, generator=None):
 # (N = 200k). Whether this pays off depends on the machine (it is slower on an Apple M4); results are identical.
 EGNN_BLOCK = {"particles": 0}
 
+# Row-chunked GEMMs for sampling on CPU. All products in the EGNN are tall and narrow ([N*k or N, <=128] x [<=128, 64]).
+# MKL threads a single such GEMM poorly: on a dual EPYC 75F3, [1.6M,64]x[64,64] runs at ~0.9 TFLOP/s on 64 threads,
+# barely faster than on 16. Split into one block of rows per thread, the same product runs as a batched GEMM that MKL
+# parallelises over the blocks: ~2.6-3.3 TFLOP/s on 64 threads. "on": use it; "min_rows": minimum rows per block.
+ROW_GEMM = {"on": True, "min_rows": 256}
+
+
+def _rows_mm(x, w_t, out=None, accumulate=False):
+    """x (M,K) @ w_t (K,N) for tall x, as a batched GEMM over one block of rows per thread (see ROW_GEMM).
+    accumulate=True adds the product to out in place. Use without autograd only."""
+    M, K = x.shape
+    P = min(torch.get_num_threads(), M // ROW_GEMM["min_rows"])
+    if not ROW_GEMM["on"] or x.device.type != "cpu" or P <= 1:
+        if out is None:
+            return torch.mm(x, w_t)
+        return out.addmm_(x, w_t) if accumulate else torch.mm(x, w_t, out=out)
+    x = x.contiguous()
+    w_t = w_t.contiguous()
+    if out is None:
+        out = x.new_empty(M, w_t.shape[1])
+    q = M // P
+    m0 = P * q
+    xb, ob, wb = x[:m0].view(P, q, K), out[:m0].view(P, q, -1), w_t.expand(P, K, -1)
+    if accumulate:
+        ob.baddbmm_(xb, wb)
+    else:
+        torch.bmm(xb, wb, out=ob)
+    if m0 < M:  # remaining rows (fewer than P)
+        if accumulate:
+            out[m0:].addmm_(x[m0:], w_t)
+        else:
+            torch.mm(x[m0:], w_t, out=out[m0:])
+    return out
+
+
+def _linear(x, lin, inplace):
+    """lin(x) for x (..., in): row-chunked GEMM plus bias when sampling (inplace), the module itself otherwise."""
+    if not inplace:
+        return lin(x)
+    y = _rows_mm(x.reshape(-1, x.shape[-1]), lin.weight.T)
+    if lin.bias is not None:
+        y.add_(lin.bias)
+    return y.view(*x.shape[:-1], -1)
+
 
 class EGNNField(nn.Module):
     def __init__(self, hidden_features_dim=96, cond_in=2, n_mp=4, k=24, n_rbf=16, rbf_max=2.5,
@@ -585,8 +629,9 @@ class EGNNField(nn.Module):
           - scalar_weight and msg_gate are evaluated with one matrix product with two outputs; in the last layer the
             node update (msg_gate, update_feat) is skipped, since it does not affect v, and the gate column is
             replaced by zeros (a one-column product runs as a single-threaded matrix-vector product in MKL);
-          - without autograd (sampling), activations and the gate product are applied in place, and the edge
-            computations run in blocks of EGNN_BLOCK["particles"] particles, so that their temporaries stay in cache.
+          - without autograd (sampling), activations and the gate product are applied in place, the matrix products
+            run as row-chunked batched GEMMs on CPU (ROW_GEMM), and the edge computations can run in blocks of
+            EGNN_BLOCK["particles"] particles, so that their temporaries stay in cache.
         Particles and configurations are flattened to B*N rows; edges of particle r are rows r*k ... r*k + k-1."""
         B, N, _ = x.shape
         BN, D = B * N, self.hidden_features_dim
@@ -618,8 +663,12 @@ class EGNNField(nn.Module):
             last = l == self.n_mp - 1
 
             # node terms of the first edge layer, for all particles: W_i h_i + b and W_j h_j
-            h_i = torch.addmm(lin1.bias, h, lin1.weight[:, :D].T)           # (B*N, dim)
-            h_j = torch.mm(h, lin1.weight[:, D:2 * D].T)                     # (B*N, dim), rows gathered per edge
+            if inplace:
+                h_i = _rows_mm(h, lin1.weight[:, :D].T).add_(lin1.bias)     # (B*N, dim)
+                h_j = _rows_mm(h, lin1.weight[:, D:2 * D].T)                 # (B*N, dim), rows gathered per edge
+            else:
+                h_i = torch.addmm(lin1.bias, h, lin1.weight[:, :D].T)
+                h_j = torch.mm(h, lin1.weight[:, D:2 * D].T)
 
             # scalar_weight and msg_gate in one product with two outputs. The node update of the last layer does not
             # affect v, so its gate is not needed there: a zero column keeps the product at two outputs.
@@ -640,8 +689,13 @@ class EGNNField(nn.Module):
                         m_agg[s:e] = m_b
             v = v + dv
 
-            if not last:
-                h = h + self.update_feat[l](torch.cat([h, m_agg], dim=-1))  # residual node update
+            if not last:  # residual node update
+                u = torch.cat([h, m_agg], dim=-1)
+                if inplace:  # update_feat = Linear, LayerNorm, SiLU, Linear, with row-chunked GEMMs
+                    lin_a, norm, act, lin_b = self.update_feat[l]
+                    h = h + _linear(act(norm(_linear(u, lin_a, True))), lin_b, True)
+                else:
+                    h = h + self.update_feat[l](u)
 
             if self.substract_mean_v:  # zero-mean projection, per configuration
                 v = (v.view(B, N, 3) - v.view(B, N, 3).mean(dim=1, keepdim=True)).reshape(BN, 3)
@@ -657,11 +711,14 @@ class EGNNField(nn.Module):
         W_e = lin1.weight[:, 2 * D:].T                          # (n_edge, dim)
         pre = h_j.index_select(0, flat[s * kk:e * kk])          # ((e-s)*k, dim) W_j h_j, new tensor
         if inplace:
-            pre = pre.addmm_(ef[s * kk:e * kk], W_e).view(e - s, kk, D).add_(h_i[s:e].unsqueeze(1))
+            pre = _rows_mm(ef[s * kk:e * kk], W_e, out=pre, accumulate=True)
+            pre = pre.view(e - s, kk, D).add_(h_i[s:e].unsqueeze(1))
+            m = F_.silu(_linear(F_.silu(pre, inplace=True), lin2, True), inplace=True)    # (e-s, k, dim) messages
+            heads = _rows_mm(m.view(-1, D), w_h.T).add_(b_h).view(e - s, kk, -1)          # (e-s, k, 2)
         else:
             pre = torch.addmm(pre, ef[s * kk:e * kk], W_e).view(e - s, kk, D) + h_i[s:e].unsqueeze(1)
-        m = F_.silu(lin2(F_.silu(pre, inplace=inplace)), inplace=inplace)    # (e-s, k, dim) messages
-        heads = F_.linear(m, w_h, b_h)                          # (e-s, k, 2)
+            m = F_.silu(lin2(F_.silu(pre)))
+            heads = F_.linear(m, w_h, b_h)
 
         # equivariant velocity contribution: scalar weight times (x_i - x_j) / (d_ij + 1)
         dv = (heads[..., :1] * direction[s:e]).sum(dim=1)
