@@ -964,7 +964,12 @@ class ConditionalFlowMatch(nn.Module):
         if solver is not None:
             assert solver in ("euler", "rk4")
         x = self._sample_prior(cond.shape[0], N, L, device)
-        x = self._integrate(x, cond, L, steps, solver=solver)
+        # Particles are interchangeable: integrate them in Morton (Z-curve) order, so that neighbours are close in
+        # memory (faster k-d tree build, queries and neighbour gathers), and restore the original order at the end.
+        perm = torch.stack([torch.argsort(_morton_code((x[b] / L) % 1.0)) for b in range(x.shape[0])])
+        perm = perm.unsqueeze(-1).expand(-1, -1, 3)
+        x = self._integrate(torch.gather(x, 1, perm), cond, L, steps, solver=solver)
+        x = torch.empty_like(x).scatter_(1, perm, x)
         return (x / L) % 1.0
 
 
