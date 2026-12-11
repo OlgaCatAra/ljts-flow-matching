@@ -21,6 +21,11 @@ import torch.nn as nn
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
 
+try:
+    import numba          # optional: parallel cell-list k-NN on CPU (otherwise scipy's cKDTree)
+except ImportError:
+    numba = None
+
 
 # ======================================================================================================================
 # Periodic k-NN graph
@@ -81,17 +86,21 @@ def _cell_list_knn_single(x, L, k, r_cell):
         r_cell = r_cell * 1.35                                # too few candidates somewhere: larger cells, retry
 
 
-# k-NN backend for CPU tensors.
-#   "kdtree": exact periodic k-NN with scipy's cKDTree. The cell list below builds (N, 27 * max_per_cell) candidate
-#             tensors (about 90x more candidate pairs than graph edges for k = 8 and r_cell = 2.5); that work is
-#             memory-bandwidth bound and does not scale with the number of threads.
-#   "cell"  : the original brute-force / cell-list path (as used in training, which ran on GPU).
-# The tree is built serially; the queries are split into chunks and run on a persistent thread pool (cKDTree.query
-# releases the GIL). scipy's own workers= argument is not used: it starts new threads on every call.
-#   n_workers        : pool size; None = torch.get_num_threads()
-#   chunks_per_worker: chunks per worker, for load balance
-#   min_chunk        : minimum number of queries per chunk (bounds the per-chunk overhead for small N)
-KNN = {"cpu_backend": "kdtree", "n_workers": None, "chunks_per_worker": 2, "min_chunk": 1024}
+# k-NN backend for CPU tensors (all exact; they differ only in the order of equidistant neighbours).
+#   "numba" : cell-list search compiled with numba, parallel over particles (see _numba_knn_single). Used when numba
+#             is installed; otherwise "kdtree".
+#   "kdtree": periodic k-d tree (scipy's cKDTree). The tree is built serially; the queries are split into chunks and
+#             run on a persistent thread pool (cKDTree.query releases the GIL, but the Python code around it does not,
+#             which limits scaling). scipy's own workers= argument is not used: it starts new threads on every call.
+#   "cell"  : the original brute-force / cell-list path (as used in training, which ran on GPU). It builds
+#             (N, 27 * max_per_cell) candidate tensors (about 90x more candidate pairs than graph edges for k = 8 and
+#             r_cell = 2.5); that work is memory-bandwidth bound and does not scale with the number of threads.
+#   n_workers        : threads for the k-NN; None = torch.get_num_threads()
+#   chunks_per_worker: chunks per worker, for load balance ("kdtree")
+#   min_chunk        : minimum number of queries per chunk ("kdtree"; bounds the per-chunk overhead for small N)
+#   cell_occupancy   : mean number of particles per cell ("numba")
+KNN = {"cpu_backend": "numba" if numba is not None else "kdtree", "n_workers": None, "chunks_per_worker": 2,
+       "min_chunk": 1024, "cell_occupancy": 3.0}
 _KNN_POOL = {"pool": None, "size": 0}
 
 
@@ -157,12 +166,159 @@ def _kdtree_knn_single(x, L, k):
     return out.to(x.device)
 
 
+if numba is not None:
+    @numba.njit(cache=True)
+    def _nb_cell_sort(xn, L, nc):
+        """Counting sort of the particles xn (N,3) in [0, L) into nc^3 cells. Returns the particle order, the start
+        of each cell in it (nc^3 + 1), and the positions in that order."""
+        N = xn.shape[0]
+        w = L / nc
+        cid = np.empty(N, np.int64)
+        start = np.zeros(nc * nc * nc + 1, np.int64)
+        for i in range(N):
+            c0 = min(int(xn[i, 0] / w), nc - 1)
+            c1 = min(int(xn[i, 1] / w), nc - 1)
+            c2 = min(int(xn[i, 2] / w), nc - 1)
+            cid[i] = (c0 * nc + c1) * nc + c2
+            start[cid[i] + 1] += 1
+        for c in range(nc * nc * nc):
+            start[c + 1] += start[c]
+        fill = start[:-1].copy()
+        order = np.empty(N, np.int64)
+        xs = np.empty((N, 3))
+        for i in range(N):
+            p = fill[cid[i]]
+            fill[cid[i]] += 1
+            order[p] = i
+            xs[p, 0] = xn[i, 0]
+            xs[p, 1] = xn[i, 1]
+            xs[p, 2] = xn[i, 2]
+        return order, start, xs
+
+    @numba.njit(parallel=True, cache=True)
+    def _nb_knn(xs, order, start, L, nc, k, out):
+        """k nearest neighbours (excluding the particle itself) of all particles, cell-sorted (see _nb_cell_sort).
+        Each particle scans shells of cells around its own (s = 0, 1, ...: the cells at Chebyshev distance s) and
+        stops once its k-th distance is at most the distance to the boundary of the cube of cells scanned so far:
+        no unscanned particle can be closer. If the next shell would wrap around the box onto cells already scanned,
+        it scans all particles instead. Writes out[i] (original indices, sorted by distance; ties: first found)."""
+        N = xs.shape[0]
+        w = L / nc
+        half = 0.5 * L
+        n_chunks = (N + 255) // 256
+        for ch in numba.prange(n_chunks):
+            bd = np.empty(k)
+            bi = np.empty(k, np.int64)
+            for p in range(ch * 256, min(N, ch * 256 + 256)):
+                x0, x1, x2 = xs[p, 0], xs[p, 1], xs[p, 2]
+                c0 = min(int(x0 / w), nc - 1)
+                c1 = min(int(x1 / w), nc - 1)
+                c2 = min(int(x2 / w), nc - 1)
+                for m in range(k):
+                    bd[m] = np.inf
+                    bi[m] = -1
+                s = 0
+                q_lo, q_hi = 0, N
+                while True:
+                    brute = 2 * s + 1 > nc                    # shells would wrap: scan all particles once
+                    if brute:
+                        for m in range(k):
+                            bd[m] = np.inf
+                            bi[m] = -1
+                        q_lo, q_hi = 0, N
+                    for a in range(-s, s + 1):
+                        for b in range(-s, s + 1):
+                            for c in range(-s, s + 1):
+                                if brute:                     # one pass over all particles
+                                    if a != -s or b != -s or c != -s:
+                                        continue
+                                elif max(abs(a), max(abs(b), abs(c))) != s:
+                                    continue
+                                else:
+                                    cell = ((((c0 + a) % nc) * nc + (c1 + b) % nc) * nc + (c2 + c) % nc)
+                                    q_lo, q_hi = start[cell], start[cell + 1]
+                                for q in range(q_lo, q_hi):
+                                    if q == p:
+                                        continue
+                                    d0 = xs[q, 0] - x0
+                                    d1 = xs[q, 1] - x1
+                                    d2 = xs[q, 2] - x2
+                                    if d0 > half:
+                                        d0 -= L
+                                    elif d0 < -half:
+                                        d0 += L
+                                    if d1 > half:
+                                        d1 -= L
+                                    elif d1 < -half:
+                                        d1 += L
+                                    if d2 > half:
+                                        d2 -= L
+                                    elif d2 < -half:
+                                        d2 += L
+                                    r2 = d0 * d0 + d1 * d1 + d2 * d2
+                                    if r2 < bd[k - 1]:        # insert, keeping bd sorted
+                                        m = k - 1
+                                        while m > 0 and bd[m - 1] > r2:
+                                            bd[m] = bd[m - 1]
+                                            bi[m] = bi[m - 1]
+                                            m -= 1
+                                        bd[m] = r2
+                                        bi[m] = q
+                    if brute or 2 * s + 1 == nc:              # all particles seen
+                        break
+                    # distance from the particle to the boundary of the scanned cube of cells, minus a margin for
+                    # rounding in the cell assignment
+                    g = min(min(x0 - (c0 - s) * w, (c0 + s + 1) * w - x0),
+                            min(min(x1 - (c1 - s) * w, (c1 + s + 1) * w - x1),
+                                min(x2 - (c2 - s) * w, (c2 + s + 1) * w - x2))) - 1e-9 * L
+                    if g > 0 and bd[k - 1] <= g * g:
+                        break
+                    s += 1
+                i = order[p]
+                for m in range(k):
+                    out[i, m] = order[bi[m]]
+
+
+_NUMBA_CPUS = {}
+
+
+def _numba_knn_single(x, L, k):
+    """Exact periodic k-NN for one configuration x: (N,3) on the CPU with the numba cell-list kernel.
+    Returns (N,k) indices sorted by distance."""
+    N = x.shape[0]
+    k_eff = min(k, N - 1)
+    xt = torch.remainder(x.detach().to(torch.float64), L)
+    xn = torch.where(xt >= L, torch.zeros_like(xt), xt).numpy()     # remainder can round up to exactly L
+    nc = max(1, int(L / (KNN["cell_occupancy"] * L ** 3 / N) ** (1 / 3)))
+    out = np.empty((N, k_eff), dtype=np.int64)
+    n = min(KNN["n_workers"] or torch.get_num_threads(), numba.config.NUMBA_NUM_THREADS)
+    numba.set_num_threads(max(1, n))
+    # numba's worker threads inherit the affinity of the thread that starts them; with OMP_PROC_BIND the main thread
+    # is pinned to one core. Widen it to all CPUs of the process while the kernel runs (see _process_cpus).
+    if "cpus" not in _NUMBA_CPUS:
+        _NUMBA_CPUS["cpus"] = _process_cpus()
+    cpus = _NUMBA_CPUS["cpus"]
+    old = os.sched_getaffinity(0) if cpus else None
+    if cpus:
+        os.sched_setaffinity(0, cpus)
+    try:
+        with torch.profiler.record_function("knn::cell_sort"):
+            order, start, xs = _nb_cell_sort(xn, float(L), nc)
+        with torch.profiler.record_function("knn::numba"):
+            _nb_knn(xs, order, start, float(L), nc, k_eff, out)
+    finally:
+        if cpus:
+            os.sched_setaffinity(0, old)
+    return torch.from_numpy(out).to(x.device)
+
+
 def build_knn(x, L, k, r_cell=2.5, brute_below=1200):
-    """Neighbour graph (B,N,k). On CPU: periodic k-d tree (see KNN). Otherwise: brute force for small N, cell list
-    for large N."""
+    """Neighbour graph (B,N,k). On CPU: see KNN. Otherwise: brute force for small N, cell list for large N."""
     B, N, _ = x.shape
     with torch.no_grad():
-        if x.device.type == "cpu" and KNN["cpu_backend"] == "kdtree":
+        if x.device.type == "cpu" and KNN["cpu_backend"] == "numba" and numba is not None:
+            return torch.stack([_numba_knn_single(x[b], L, k) for b in range(B)], 0)
+        if x.device.type == "cpu" and KNN["cpu_backend"] in ("kdtree", "numba"):
             return torch.stack([_kdtree_knn_single(x[b], L, k) for b in range(B)], 0)
         if N <= brute_below:
             return knn_min_image(x, L, k)

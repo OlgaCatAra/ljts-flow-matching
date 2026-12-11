@@ -8,6 +8,7 @@ OUT_CSV right after the run, so a job that hits the time limit can simply be res
     python gen_threads.py --threads 64 --out prof_64 --profile   # plus a per-op profile (torch.profiler)
     python gen_threads.py --threads 64 --egnn_block 0 8192 16384 32768 --out blocks_64   # scan EGNN block sizes
     python gen_threads.py --threads 16 64 --row_gemm 0 1 --out rowgemm   # with/without row-chunked GEMMs
+    python gen_threads.py --threads 64 --knn kdtree numba --out knn_64    # k-NN backends (fm_model_phys.KNN)
 Plot:  python plot_gen_threads.py --csv thread_probe/gen_threads_runs.csv
 """
 import argparse
@@ -73,6 +74,8 @@ def main():
                     help="particles per block of EGNN edge computations (fm_model_phys.EGNN_BLOCK); 0 = no blocking")
     ap.add_argument("--row_gemm", type=int, nargs="+", default=[1],
                     help="1/0: with/without row-chunked GEMMs (fm_model_phys.ROW_GEMM)")
+    ap.add_argument("--knn", nargs="+", default=[None],
+                    help="CPU k-NN backend(s): numba, kdtree, cell (fm_model_phys.KNN); default: the module's default")
     a = ap.parse_args()
 
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
@@ -81,26 +84,32 @@ def main():
         old = pd.read_csv(a.out)
         blk = old.egnn_block if "egnn_block" in old.columns else [0] * len(old)
         rg = old.row_gemm if "row_gemm" in old.columns else [0] * len(old)
-        done = set(zip(old.N, old.threads, old.rep, blk, rg))
+        kb = old.knn if "knn" in old.columns else ["kdtree"] * len(old)
+        done = set(zip(old.N, old.threads, old.rep, blk, rg, kb))
     model, fm = load_model(a.ckpt, a.code_dir)
-    print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}")
+    print(f"model {a.ckpt}; allowed CPUs {len(os.sched_getaffinity(0))}; output {a.out}; "
+          f"numba {getattr(getattr(fm, 'numba', None), '__version__', 'not installed')}")
+    knn_default = getattr(fm, "KNN", {}).get("cpu_backend", "kdtree")
 
-    for N, p, blk, rg in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm):
-        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk, rg) not in done]
-        tag = f"N={N} threads={p} egnn_block={blk} row_gemm={rg}"
+    for N, p, blk, rg, kb in itertools.product(a.N, a.threads, a.egnn_block, a.row_gemm, a.knn):
+        kb = kb or knn_default
+        todo = [r for r in range(1, a.reps + 1) if (N, p, r, blk, rg, kb) not in done]
+        tag = f"N={N} threads={p} egnn_block={blk} row_gemm={rg} knn={kb}"
         if not todo:
             print(f"{tag}: done before")
             continue
         fm.EGNN_BLOCK["particles"] = blk
         if hasattr(fm, "ROW_GEMM"):
             fm.ROW_GEMM["on"] = bool(rg)
+        if hasattr(fm, "KNN"):
+            fm.KNN["cpu_backend"] = kb
         torch.set_num_threads(p)
         sample(model, WARMUP_N, 0)                    # warm-up at this thread count, not timed
         for rep in todo:
             c0, t0 = cpu_time(), time.perf_counter()
             sample(model, N, rep)
             t, cpu = time.perf_counter() - t0, cpu_time() - c0
-            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, row_gemm=rg, t_gen_s=t, core_s=p * t, cpu_s=cpu,
+            row = dict(N=N, threads=p, rep=rep, egnn_block=blk, row_gemm=rg, knn=kb, t_gen_s=t, core_s=p * t, cpu_s=cpu,
                        busy_cores=cpu / t, torch_threads=torch.get_num_threads(),
                        allowed_cpus=len(os.sched_getaffinity(0)),
                        T=T_STAR, rho=RHO_STAR, steps=STEPS, host=os.uname().nodename)
@@ -112,8 +121,10 @@ def main():
                 with profile(activities=[ProfilerActivity.CPU], record_shapes=True) as prof:
                     sample(model, N, rep)
                 pool = getattr(fm, "_KNN_POOL", {})
-                print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN pool: {pool.get('size')} threads "
-                      f"on {pool.get('cpus')} CPUs", flush=True)
+                nb = getattr(fm, "numba", None)
+                layer = nb.threading_layer() if nb is not None and kb == "numba" else None
+                print(f"profiled sample: {time.perf_counter() - t0:.2f} s; k-NN {kb}; k-NN pool: {pool.get('size')} "
+                      f"threads on {pool.get('cpus')} CPUs; numba threading layer {layer}", flush=True)
                 print(prof.key_averages().table(sort_by="self_cpu_time_total", row_limit=25), flush=True)
                 print(prof.key_averages(group_by_input_shape=True).table(
                     sort_by="self_cpu_time_total", row_limit=25, max_shapes_column_width=60), flush=True)
