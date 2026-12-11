@@ -42,8 +42,8 @@ def main():
 
     cfg = torch.__config__.show()
     libs = [l.strip(" -") for l in cfg.splitlines() if "Math Kernel Library" in l or "oneDNN" in l]
-    flags = [f.strip() for f in cfg.replace("\n", ",").split(",")
-             if f.strip().startswith(("BLAS_INFO", "LAPACK_INFO", "USE_MKL", "USE_MKLDNN", "USE_OPENMP"))]
+    flags = [f.strip().split(": ")[-1] for f in cfg.replace("\n", ",").split(",")
+             if f.strip().split(": ")[-1].startswith(("BLAS_INFO", "LAPACK_INFO", "USE_MKL", "USE_OPENMP"))]
     print(f"torch {torch.__version__}; ATen CPU capability: {torch.backends.cpu.get_cpu_capability()}; "
           f"OMP_PROC_BIND={os.environ.get('OMP_PROC_BIND')} OMP_PLACES={os.environ.get('OMP_PLACES')}")
     print("build:", " | ".join(libs + flags))
